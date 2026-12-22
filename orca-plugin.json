@@ -1,0 +1,166 @@
+{
+  "manifestVersion": 2,
+  "id": "google-colab-cowork",
+  "name": "Google Colab Cowork",
+  "version": "1.4.0",
+  "description": "Google Colab Cowork：Orca 侧边栏工作台与 Agent 协作套件。支持多 Colab 账号独立开关与快捷添加授权、Google Drive 模型库配额与子目录管理、多目录本地产出聚合与可配置展示条数及媒体预览，并内置 Colab 训练与 Drive 存模型 MCP 工具和新手引导。",
+  "author": {
+    "name": "Chenhhh66666",
+    "url": "https://github.com/Chenhhh66666"
+  },
+  "repository": "https://github.com/Chenhhh66666/google-colab-cowork",
+  "engines": {
+    "orca": ">=1.4.276"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "contributes": {
+    "panels": [
+      {
+        "id": "google-colab-cowork",
+        "title": "Colab Cowork",
+        "icon": "cloud",
+        "entry": "src/panel.html"
+      }
+    ],
+    "commands": [
+      {
+        "id": "colab-cowork.refresh",
+        "title": "Google Colab Cowork: 立即刷新面板"
+      },
+      {
+        "id": "colab-cowork.doctor",
+        "title": "Google Colab Cowork: 环境自检与配置状态"
+      },
+      {
+        "id": "colab-cowork.installSkills",
+        "title": "Google Colab Cowork: 安装配套 Agent Skills"
+      }
+    ],
+    "mcpServers": [
+      {
+        "name": "colab-cowork",
+        "command": "node",
+        "args": [
+          "tools/mcp-server.mjs"
+        ]
+      }
+    ],
+    "settings": [
+      {
+        "key": "colabxPath",
+        "title": "colabx.py 路径",
+        "description": "可选。Colab 多账号脚本 colabx.py 的完整路径（可留空并在面板添加账号时一键启用插件内置 tools/colabx.py）。",
+        "type": "string",
+        "default": "",
+        "placeholder": "例如 C:\\tools\\colabx.py"
+      },
+      {
+        "key": "colabAccounts",
+        "title": "Colab 账号别名（兼容旧版）",
+        "description": "可选。逗号分隔的 colabx 账号别名，例如 acc1,acc2；留空且未配置下方结构化账号列表时，自动读取 colabx 中已登录的全部账号。",
+        "type": "string",
+        "default": "",
+        "placeholder": "acc1,acc2"
+      },
+      {
+        "key": "colabAccountsConfig",
+        "title": "Colab 账号管理列表（JSON）",
+        "description": "由面板自动维护的多账号配置（含独立启停开关、显示备注、邮箱备注与驱动方式）。也可手工编辑 JSON 数组。",
+        "type": "string",
+        "default": "",
+        "multiline": true,
+        "placeholder": "[{\"alias\":\"acc1\",\"label\":\"主力账号\",\"enabled\":true,\"driver\":\"colabx\"}]"
+      },
+      {
+        "key": "pythonCommand",
+        "title": "Python 命令",
+        "description": "运行 colabx.py 与 cowork.py 所用的 Python 命令。",
+        "type": "string",
+        "default": "python"
+      },
+      {
+        "key": "gdrivePath",
+        "title": "gdrive 可执行文件路径",
+        "description": "可选。用于读取 Google 账号存储配额及上传大体积模型文件的 gdrive 可执行文件完整路径。留空则跳过配额读取。为遵守 Google Drive 限流，配额最多每 10 分钟查询一次。",
+        "type": "string",
+        "default": "",
+        "placeholder": "例如 C:\\tools\\gdrive.exe"
+      },
+      {
+        "key": "orcaCommand",
+        "title": "Orca 命令",
+        "description": "用于调用 orca drive 命令的 Orca 可执行文件。默认 orca：会自动查找 Windows 常见安装位置，找不到时从 PATH 调用；也可填写完整路径。",
+        "type": "string",
+        "default": "orca"
+      },
+      {
+        "key": "driveFolderId",
+        "title": "Google Drive 文件夹 ID",
+        "description": "可选。要统计与存放模型的 Drive 文件夹 ID（打开该文件夹后地址栏 folders/ 后面的那串字符）。留空则不显示 Drive 文件列表。为遵守 Google Drive 限流，文件列表最多每 5 分钟查询一次。",
+        "type": "string",
+        "default": ""
+      },
+      {
+        "key": "driveFolderName",
+        "title": "Drive 文件夹显示名称",
+        "description": "面板与 Colab 挂载路径中展示的模型库文件夹名称。",
+        "type": "string",
+        "default": "模型库"
+      },
+      {
+        "key": "driveSubfolders",
+        "title": "按目录统计的子文件夹",
+        "description": "逗号分隔的子文件夹名，会逐个读取统计占用，也可用于一键初始化模型库目录结构；留空则不统计分目录。",
+        "type": "string",
+        "default": "diffusion_models,text_encoders,loras,vae,checkpoints"
+      },
+      {
+        "key": "localRoot",
+        "title": "本地工作区路径（单目录兼容）",
+        "description": "可选。旧版单目录路径配置；当下方多目录配置留空时自动沿用，确保旧配置无缝兼容。",
+        "type": "string",
+        "default": "",
+        "placeholder": "例如 D:\\Projects"
+      },
+      {
+        "key": "localRoots",
+        "title": "本地产出物多目录配置",
+        "description": "可选。支持配置多个本地产出物文件夹（面板自动维护 JSON 数组，也支持分号或换行分隔多个目录路径）。",
+        "type": "string",
+        "default": "",
+        "multiline": true,
+        "placeholder": "[{\"path\":\"D:\\\\Outputs\",\"label\":\"产出目录\",\"enabled\":true}]"
+      },
+      {
+        "key": "localProjects",
+        "title": "扫描的子项目文件夹",
+        "description": "可选。逗号分隔的子文件夹名，只扫描这些子目录；留空则扫描已启用目录下的全部非隐藏子文件夹与顶层产出。",
+        "type": "string",
+        "default": ""
+      },
+      {
+        "key": "recentLimit",
+        "title": "最近产出显示条数上限",
+        "description": "控制「最近产出与任务」的展示条数上限（范围 5–200，默认 24；也可在面板内直接切换）。",
+        "type": "integer",
+        "default": 24,
+        "minimum": 5,
+        "maximum": 200
+      },
+      {
+        "key": "shareNote",
+        "title": "Drive 共享说明",
+        "description": "可选。显示在 Drive 卡片下的一行备注（例如已共享给谁）；留空则不显示。",
+        "type": "string",
+        "default": ""
+      }
+    ]
+  },
+  "capabilities": [
+    {
+      "kind": "settings:own"
+    }
+  ]
+}
