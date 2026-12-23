@@ -422,7 +422,7 @@
     state.error = null
     render()
     try {
-      var answer = await orca.plugin.request('snapshot.get', force ? { force: true } : undefined, { timeoutMs: 60000 })
+      var answer = await orca.plugin.request('snapshot.get', force ? { force: true } : undefined, { timeoutMs: 95000 })
       receive(answer, Boolean(force))
     } catch (error) {
       state.error = errText(error)
@@ -958,17 +958,31 @@
   function renderSessionsBlock(colab, summary) {
     var sessions = summary.sessions || []
     var groupErrors = (colab.sessionGroups || []).filter(function (g) { return g.error })
-    var countText = sessions.length ? sessions.length + ' 个运行中' : '空闲'
+    var activeCount = summary.active || 0
+    var effectiveCount = Math.max(sessions.length, activeCount)
+    var countText = effectiveCount > 0 ? effectiveCount + ' 个运行中' : '空闲'
     var blockChildren = [
       h('div', { class: 'sessions-head' },
         h('span', { class: 'sessions-title' }, '活跃会话'),
-        h('span', { class: 'pill-tag ' + (sessions.length ? 'success' : '') }, countText))
+        h('span', { class: 'pill-tag ' + (effectiveCount > 0 ? 'success' : '') }, countText))
     ]
     if (sessions.length) {
       blockChildren.push(h('div', { class: 'session-list' }, sessions.map(function (session) {
+        if (session.inferred) {
+          var rateNote = typeof session.rate === 'number' ? '当前消耗 ' + session.rate.toFixed(2) + ' CU/h' : '实例正在运行'
+          return h('div', { class: 'session-card busy' },
+            h('div', { class: 'row between' },
+              h('span', { class: 'sm weight-semibold truncate', title: session.name }, session.name),
+              h('span', { class: 'row', style: { gap: '4px' } }, badge('运行中', 'warning'))),
+            h('div', { class: 'xs muted truncate' }, rateNote + ' · 机型与脚本详情将在下次刷新补齐'))
+        }
         var machine = machineDetails(session)
         var isBusy = session.status === 'BUSY' || session.status === 'RUNNING'
-        var statusLabel = (session.stale || colab.stale ? '缓存 · ' : '') + (session.status === 'BUSY' ? '运行中' : (session.status || '活跃'))
+        var statusText = session.status === 'BUSY' ? '运行中'
+          : session.status === 'RUNNING' ? '运行中'
+            : session.status === 'ACTIVE' ? '活跃'
+              : (session.status || '活跃')
+        var statusLabel = (session.stale || colab.stale ? '缓存 · ' : '') + statusText
         var metaParts = [session.account]
         if (machine.specs.length) metaParts.push(machine.specs.join(' · '))
         else if (session.shape) metaParts.push(session.shape)
@@ -982,13 +996,21 @@
           h('div', { class: 'xs muted truncate', title: metaParts.join(' · ') }, metaParts.join(' · ')),
           session.running ? h('div', { class: 'xs tone-warning truncate', title: session.running }, '正在执行 · ' + session.running) : null)
       })))
+    } else if (activeCount > 0) {
+      blockChildren.push(h('div', { class: 'session-card busy' },
+        h('div', { class: 'row between' },
+          h('span', { class: 'sm weight-semibold' }, '检测到 ' + activeCount + ' 个活跃实例'),
+          badge('同步中', 'warning')),
+        h('div', { class: 'xs muted' }, '正在拉取机型与脚本详情，可稍后点击刷新。')))
     } else {
       blockChildren.push(h('div', { class: 'sessions-empty' },
         h('span', {}, '当前无运行中会话'),
         summary.uncertain ? h('span', { class: 'tone-warning' }, '部分状态待确认') : null))
     }
     groupErrors.forEach(function (g) {
-      blockChildren.push(h('div', { class: 'xs tone-warning' }, g.alias + ' 会话：' + g.error))
+      var hasFallback = (g.sessions || []).length > 0
+      blockChildren.push(h('div', { class: 'xs ' + (hasFallback ? 'muted' : 'tone-warning') },
+        hasFallback ? (g.alias + ' 详情暂缓更新（' + g.error + '），已保留当前会话显示') : (g.alias + ' 会话：' + g.error)))
     })
     return h('div', { class: 'sessions-section' }, blockChildren)
   }

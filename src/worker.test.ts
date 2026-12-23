@@ -1,5 +1,5 @@
 import { assert, test } from 'orca/testing'
-import { cacheFilePath, collectSnapshot, initDriveSubfolders, installBundledSkills, LIBRARY_MIN_INTERVAL_MS, parseColabx, parseDriveList, parseQuota, parseSessions, quotaFailure, QUOTA_MIN_INTERVAL_MS, QUOTA_RATE_LIMIT_COOLDOWN_MS, readConfig, readLibrary, readQuota, readUiState, runCommand, runtimeConfigFilePath, sanitizeUiState, uiStateFilePath, writeRuntimeConfig, writeUiState } from './worker'
+import { cacheFilePath, COLAB_SESSIONS_FALLBACK_TIMEOUT_MS, COLAB_STATUS_TIMEOUT_MS, collectSnapshot, initDriveSubfolders, installBundledSkills, LIBRARY_MIN_INTERVAL_MS, parseColabx, parseDriveList, parseQuota, parseSessions, quotaFailure, QUOTA_MIN_INTERVAL_MS, QUOTA_RATE_LIMIT_COOLDOWN_MS, readConfig, readLibrary, readQuota, readUiState, runCommand, runtimeConfigFilePath, sanitizeUiState, uiStateFilePath, writeRuntimeConfig, writeUiState } from './worker'
 import { DEFAULT_CONFIG, MAX_RECENT_LIMIT, MIN_RECENT_LIMIT, mergeConfiguredAccounts, parseConfig, serializeColabAccountsConfig, serializeLocalRoots, type Config } from './config'
 import { cacheSnapshot } from './cache'
 import { createSnapshotService } from './snapshot-service'
@@ -568,4 +568,74 @@ test('panel separates active sessions from account management and wires dual-lay
   assert.match(panelJs, /account-list/)
   assert.match(panelCss, /\.sessions-section\s*\{/)
   assert.match(panelCss, /\.account-list,\s*\.root-list\s*\{/)
+})
+
+test('session fallback uses generous timeout, skips 0-instance accounts, preserves stale cache, and synthesizes usage fallback card', async () => {
+  assert.ok(COLAB_STATUS_TIMEOUT_MS >= 20_000, 'status timeout must cover busy GPU kernel + CLI cold start')
+  assert.ok(COLAB_SESSIONS_FALLBACK_TIMEOUT_MS >= 15_000, 'sessions fallback timeout must exceed ~7-8s CLI baseline')
+
+  const seenTimeouts: { cmd: string; alias?: string; timeoutMs: number }[] = []
+  // 1) Mixed active (acc1) + idle (acc2): status times out, sessions succeeds -> no group.error, acc2 skipped!
+  const prev = sampleSnapshot()
+  prev.colab.sessionGroups = [{
+    alias: 'acc1',
+    sessions: [{ account: 'acc1', name: 'job-a', endpoint: 'gpu-t4-1', hardware: 'T4', shape: 'High-RAM', variant: 'GPU', status: 'BUSY', running: 'train.py' }]
+  }]
+  const degraded = await collectSnapshot({
+    config: TEST_CONFIG,
+    run: async (_file, args, opts) => {
+      if (args[0].endsWith('.py')) {
+        seenTimeouts.push({ cmd: args[1] === 'run' ? args[3] : args[1], alias: args[1] === 'run' ? args[2] : undefined, timeoutMs: opts.timeoutMs })
+        if (args[1] === 'usage') {
+          return '== acc1 (demo1@example.com) ==\nCurrent balance: 183.00\nUsage rate: 2.17/hr\nActive assignments: 1\n== acc2 (demo2@example.com) ==\nCurrent balance: 184.45\nUsage rate: 0.00/hr\nActive assignments: 0'
+        }
+        if (args[1] === 'run' && args[3] === 'status') throw new Error('读取超时（22 秒），可稍后刷新')
+        if (args[1] === 'run' && args[3] === 'sessions') return '[job-a] gpu-t4-1 | Hardware: T4 | Shape: High-RAM | Variant: GPU'
+      }
+      if (args[0] === 'drive') return '{"ok":true,"result":{"files":[]}}'
+      return 'Used: 0 B\nLimit: 15 GB\nTrash: 0 B'
+    },
+    local: async () => emptySnapshot().local
+  }, undefined, prev)
+
+  assert.equal(seenTimeouts.some(t => t.alias === 'acc2'), false, '0-instance acc2 must not trigger session calls')
+  const sessionsCall = seenTimeouts.find(t => t.cmd === 'sessions')
+  assert.ok(sessionsCall && sessionsCall.timeoutMs >= 15_000, 'fallback sessions call must get >= 15s timeout')
+  assert.equal(degraded.colab.sessionGroups[0].error, undefined, 'successful sessions fallback should not raise alarming group error')
+  assert.equal(degraded.colab.sessionGroups[0].sessions[0].running, 'train.py', 'preserve last known running file for same endpoint')
+  assert.equal(degraded.colab.sessionGroups[0].sessions[0].status, 'BUSY')
+
+  // 2) Both status & sessions fail WITH previous real session -> preserves stale real session (never wipes to empty!)
+  const preserved = await collectSnapshot({
+    config: TEST_CONFIG,
+    run: async (_file, args) => {
+      if (args[0].endsWith('.py') && args[1] === 'usage') return '== acc1 (demo1@example.com) ==\nCurrent balance: 180\nUsage rate: 2.17/hr\nActive assignments: 1'
+      if (args[0].endsWith('.py')) throw new Error('读取超时（18 秒），可稍后刷新')
+      if (args[0] === 'drive') return '{"ok":true,"result":{"files":[]}}'
+      return 'Used: 0 B\nLimit: 15 GB\nTrash: 0 B'
+    },
+    local: async () => emptySnapshot().local
+  }, undefined, prev)
+  assert.equal(preserved.colab.sessionGroups[0].sessions.length, 1)
+  assert.equal(preserved.colab.sessionGroups[0].sessions[0].stale, true)
+  assert.equal(preserved.colab.sessionGroups[0].sessions[0].hardware, 'T4')
+
+  // 3) Both status & sessions fail WITHOUT previous cache, but usage confirms active=1 -> synthesizes usage fallback card!
+  const inferred = await collectSnapshot({
+    config: TEST_CONFIG,
+    run: async (_file, args) => {
+      if (args[0].endsWith('.py') && args[1] === 'usage') return '== acc1 (demo1@example.com) ==\nCurrent balance: 180\nUsage rate: 2.17/hr\nActive assignments: 1'
+      if (args[0].endsWith('.py')) throw new Error('network error')
+      if (args[0] === 'drive') return '{"ok":true,"result":{"files":[]}}'
+      return 'Used: 0 B\nLimit: 15 GB\nTrash: 0 B'
+    },
+    local: async () => emptySnapshot().local
+  })
+  assert.equal(inferred.colab.sessionGroups[0].sessions.length, 1)
+  assert.equal(inferred.colab.sessionGroups[0].sessions[0].inferred, true)
+  assert.equal(inferred.colab.sessionGroups[0].sessions[0].rate, 2.17)
+  assert.equal(inferred.colab.sessionGroups[0].sessions[0].status, 'RUNNING')
+  const cachedInferred = cacheSnapshot(inferred)
+  assert.equal(cachedInferred?.colab.sessionGroups[0].sessions[0].inferred, true)
+  assert.equal(cachedInferred?.colab.sessionGroups[0].sessions[0].rate, 2.17)
 })

@@ -291,6 +291,28 @@ function getColab(run: CommandRunner, signal?: AbortSignal, previous?: ColabData
   return request
 }
 
+/** Realistic CLI timeouts: colab CLI cold start + keyring + proxy takes ~7-8s per command. */
+export const COLAB_USAGE_TIMEOUT_MS = 40_000
+export const COLAB_STATUS_TIMEOUT_MS = 22_000
+export const COLAB_SESSIONS_FALLBACK_TIMEOUT_MS = 18_000
+
+function inferredSessionFromUsage(account: ColabAccount): ColabSession {
+  const count = account.active ?? 1
+  const burning = account.rate !== null && account.rate > 0
+  return {
+    account: account.alias,
+    name: count > 1 ? `${account.alias}（${count} 个活跃实例）` : `${account.alias} 运行中实例`,
+    endpoint: '',
+    hardware: '',
+    shape: '',
+    variant: '',
+    status: burning ? 'RUNNING' : 'ACTIVE',
+    inferred: true,
+    activeCount: count,
+    rate: account.rate
+  }
+}
+
 async function readColab(run: CommandRunner, signal?: AbortSignal, previous?: ColabData, config: Config = DEFAULT_CONFIG): Promise<ColabData> {
   const canUseBundled = existsSync(bundledColabxPath())
   const configuredList = mergeConfiguredAccounts(config)
@@ -345,11 +367,12 @@ async function readColab(run: CommandRunner, signal?: AbortSignal, previous?: Co
 
   const queryAliases = configuredList.length > 0 ? enabledConfigured.map(item => item.alias) : []
   const result: ColabData = { accounts: [], sessionGroups: [], configured: true, canUseBundledColabx: canUseBundled }
-  const deadline = Date.now() + 48000
+  const expectedAccounts = Math.max(2, queryAliases.length || previous?.accounts.length || 2)
+  const deadline = Date.now() + Math.max(75_000, COLAB_USAGE_TIMEOUT_MS + expectedAccounts * 25_000)
   let queriedAccounts: ColabAccount[] = []
 
   try {
-    queriedAccounts = parseColabx(await run(config.pythonCommand, [config.colabxPath, 'usage', ...queryAliases], { timeoutMs: 35000, signal }))
+    queriedAccounts = parseColabx(await run(config.pythonCommand, [config.colabxPath, 'usage', ...queryAliases], { timeoutMs: COLAB_USAGE_TIMEOUT_MS, signal }))
     if (!queriedAccounts.length && configuredList.length === 0) {
       result.error = '没有读取到 Colab 账号，请检查 colabx 登录状态。'
     }
@@ -417,21 +440,41 @@ async function readColab(run: CommandRunner, signal?: AbortSignal, previous?: Co
     // usage already queried the server for assignments. Avoid another credential
     // swap and network round-trip for accounts confirmed idle or not logged in.
     if (account.active === 0 || account.unauthenticated) continue
+    const prevSessions = (previous?.sessionGroups.find(g => g.alias === group.alias)?.sessions ?? []).filter(s => !s.inferred)
     try {
-      const timeoutMs = Math.min(12000, deadline - Date.now())
+      const timeoutMs = Math.min(COLAB_STATUS_TIMEOUT_MS, deadline - Date.now())
       if (timeoutMs <= 0 || signal?.aborted) throw new Error('会话读取已结束，可稍后刷新')
       try {
         group.sessions = parseSessions(await run(config.pythonCommand, [config.colabxPath, 'run', account.alias, 'status'], { timeoutMs, signal }), account.alias)
         if (group.sessions.length === 0 && account.active !== 0) throw new Error('状态列表中没有跟踪到会话')
       } catch (statusError) {
-        const remaining = Math.min(5000, deadline - Date.now())
+        const remaining = Math.min(COLAB_SESSIONS_FALLBACK_TIMEOUT_MS, deadline - Date.now())
         if (remaining <= 0 || signal?.aborted) throw statusError
-        group.sessions = parseSessions(await run(config.pythonCommand, [config.colabxPath, 'run', account.alias, 'sessions'], { timeoutMs: remaining, signal }), account.alias)
-        if (group.sessions.length) group.error = '状态暂不可用，显示会话基本信息。'
+        const basic = parseSessions(await run(config.pythonCommand, [config.colabxPath, 'run', account.alias, 'sessions'], { timeoutMs: remaining, signal }), account.alias)
+        if (basic.length === 0 && account.active !== 0) throw statusError
+        // Preserve last known status/running filename for matching endpoints when status probe timed out.
+        group.sessions = basic.map(s => {
+          const prevMatch = prevSessions.find(p => p.endpoint && p.endpoint === s.endpoint)
+          const inferredStatus = s.status || prevMatch?.status || (account.rate !== null && account.rate > 0 ? 'RUNNING' : 'ACTIVE')
+          return {
+            ...s,
+            status: inferredStatus,
+            ...(s.running ? {} : prevMatch?.running ? { running: prevMatch.running } : {})
+          }
+        })
       }
     } catch (error) {
-      group.error = shortError(error)
-      group.sessions = (previous?.sessionGroups.find(g => g.alias === group.alias)?.sessions ?? []).map(s => ({ ...s, stale: true }))
+      if (prevSessions.length > 0 && account.active !== 0) {
+        // Stale-while-revalidate: keep the last known real session cards instead of wiping them to empty.
+        group.sessions = prevSessions.map(s => ({ ...s, stale: true }))
+        group.error = shortError(error)
+      } else if (account.active !== null && account.active > 0) {
+        // Usage confirmed active instances even though detail query failed: show a consistent fallback card.
+        group.sessions = [inferredSessionFromUsage(account)]
+        group.error = shortError(error)
+      } else {
+        group.error = shortError(error)
+      }
     }
   }
   if (result.error && result.accounts.length === 0 && previous?.accounts.length) {

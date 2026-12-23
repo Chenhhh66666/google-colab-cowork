@@ -79,9 +79,12 @@ export function cacheSnapshot(value: any): Snapshot | null {
           account: text(s.account, 64), name: text(s.name, 160),
           endpoint: /^[\w.:-]{1,240}$/.test(s.endpoint ?? '') ? s.endpoint : '',
           hardware: text(s.hardware, 100), shape: text(s.shape, 100), variant: text(s.variant, 40),
-          status: /^(?:BUSY|IDLE|RUNNING|PENDING|UNKNOWN)$/.test(s.status ?? '') ? s.status : 'UNKNOWN',
+          status: /^(?:BUSY|IDLE|RUNNING|PENDING|ACTIVE|UNKNOWN)$/.test(s.status ?? '') ? s.status : '',
           running: /^[^\s<>|:\\/()]{1,160}\.(?:py|ipynb|sh|bat|cmd)$/i.test(s.running ?? '') ? s.running : undefined,
-          stale: s.stale === true
+          stale: s.stale === true,
+          ...(s.inferred === true ? { inferred: true } : {}),
+          ...(number(s.activeCount) !== null ? { activeCount: Math.floor(s.activeCount) } : {}),
+          ...(number(s.rate) !== null ? { rate: s.rate } : {})
         })) }))
     },
     drive: {

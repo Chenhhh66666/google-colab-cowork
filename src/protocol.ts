@@ -11,7 +11,21 @@ export type ColabAccount = {
   rate: number | null
   active: number | null
 }
-export type ColabSession = { account: string; name: string; endpoint: string; hardware: string; shape: string; variant: string; status: string; running?: string; stale?: boolean }
+export type ColabSession = {
+  account: string
+  name: string
+  endpoint: string
+  hardware: string
+  shape: string
+  variant: string
+  status: string
+  running?: string
+  stale?: boolean
+  /** True when status/sessions CLI failed and this card is synthesized from confirmed usage active count. */
+  inferred?: boolean
+  activeCount?: number
+  rate?: number | null
+}
 export type SessionGroup = { alias: string; sessions: ColabSession[]; error?: string }
 export type ColabData = Freshness & {
   accounts: ColabAccount[]
