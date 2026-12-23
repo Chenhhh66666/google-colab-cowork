@@ -11,6 +11,7 @@
   var MEDIA_KINDS = { image: true, video: true, audio: true }
   var LIMIT_PRESETS = [24, 50, 100, 200]
   var AUTO_REFRESH_MS = 30000
+  var UI_STATE_STORAGE_KEY = 'google-colab-cowork:ui-state:v1'
 
   var GUIDE_PROMPTS = [
     {
@@ -59,6 +60,7 @@
     showAll: false,
     open: { colab: false, drive: false, recent: false, local: false, guide: false },
     guideTouched: false,
+    userTouchedUi: false,
     recentKind: 'all',
     customLimitInput: '',
     limitSaving: false,
@@ -154,6 +156,67 @@
         done()
       } catch (e) { /* clipboard unavailable */ }
     }
+  }
+
+  // ---------- Dual-layer UI state persistence (localStorage + worker ui-state.json) ----------
+  function currentUiState() {
+    return {
+      open: {
+        colab: Boolean(state.open.colab),
+        drive: Boolean(state.open.drive),
+        recent: Boolean(state.open.recent),
+        local: Boolean(state.open.local),
+        guide: Boolean(state.open.guide)
+      },
+      guideTouched: Boolean(state.guideTouched),
+      recentKind: state.recentKind,
+      showAll: Boolean(state.showAll)
+    }
+  }
+  function applyUiState(saved) {
+    if (!saved || typeof saved !== 'object' || !saved.open || typeof saved.open !== 'object') return false
+    state.open = {
+      colab: saved.open.colab === true,
+      drive: saved.open.drive === true,
+      recent: saved.open.recent === true,
+      local: saved.open.local === true,
+      guide: saved.open.guide === true
+    }
+    if (typeof saved.guideTouched === 'boolean') state.guideTouched = saved.guideTouched
+    if (typeof saved.recentKind === 'string' && (saved.recentKind === 'all' || RECENT_KINDS.indexOf(saved.recentKind) >= 0)) {
+      state.recentKind = saved.recentKind
+    }
+    if (typeof saved.showAll === 'boolean') state.showAll = saved.showAll
+    return true
+  }
+  function readLocalUiState() {
+    try {
+      var raw = window.localStorage && window.localStorage.getItem(UI_STATE_STORAGE_KEY)
+      if (!raw) return false
+      return applyUiState(JSON.parse(raw))
+    } catch (e) { return false }
+  }
+  function persistUiState() {
+    var payload = currentUiState()
+    try {
+      if (window.localStorage) window.localStorage.setItem(UI_STATE_STORAGE_KEY, JSON.stringify(payload))
+    } catch (e) { /* sandboxed storage unavailable */ }
+    try {
+      orca.plugin.request('ui.setState', payload, { timeoutMs: 5000 }).catch(function () {})
+    } catch (e) { /* worker unavailable */ }
+  }
+  function restoreWorkerUiState() {
+    try {
+      orca.plugin.request('ui.getState', undefined, { timeoutMs: 5000 }).then(function (saved) {
+        if (!saved || state.userTouchedUi) return
+        if (applyUiState(saved)) {
+          try {
+            if (window.localStorage) window.localStorage.setItem(UI_STATE_STORAGE_KEY, JSON.stringify(currentUiState()))
+          } catch (e) { /* ignore */ }
+          render()
+        }
+      }).catch(function () {})
+    } catch (e) { /* ignore */ }
   }
 
   // ---------- Formatting (kept in step with presentation.ts) ----------
@@ -418,6 +481,8 @@
       state.addAccountForm = { alias: '', label: '', email: '', colabxPath: '', useBundled: true }
       state.addAccountOpen = false
       state.open.colab = true
+      state.userTouchedUi = true
+      persistUiState()
       if (res && res.login) state.loginBanner = res.login
       if (res && res.snapshot) receive(res.snapshot, true)
     } catch (error) {
@@ -473,6 +538,8 @@
         var added = await orca.plugin.request('local.addRoots', { paths: picked.paths }, { timeoutMs: 60000 })
         if (added && added.snapshot) receive(added.snapshot, true)
         state.open.local = true
+        state.userTouchedUi = true
+        persistUiState()
         state.rootNotice = added.added > 0
           ? ('已添加 ' + added.added + ' 个目录' + (added.skipped ? '（跳过 ' + added.skipped + ' 个重复）' : ''))
           : '所选目录已在列表中'
@@ -788,7 +855,9 @@
         class: 'collapse', type: 'button', 'aria-expanded': String(open),
         onclick: function () {
           state.open[key] = !open
+          state.userTouchedUi = true
           if (onToggle) onToggle(state.open[key])
+          persistUiState()
           render()
         }
       },
@@ -886,12 +955,49 @@
     return h('div', { class: 'subform' }, formChildren)
   }
 
+  function renderSessionsBlock(colab, summary) {
+    var sessions = summary.sessions || []
+    var groupErrors = (colab.sessionGroups || []).filter(function (g) { return g.error })
+    var countText = sessions.length ? sessions.length + ' 个运行中' : '空闲'
+    var blockChildren = [
+      h('div', { class: 'sessions-head' },
+        h('span', { class: 'sessions-title' }, '活跃会话'),
+        h('span', { class: 'pill-tag ' + (sessions.length ? 'success' : '') }, countText))
+    ]
+    if (sessions.length) {
+      blockChildren.push(h('div', { class: 'session-list' }, sessions.map(function (session) {
+        var machine = machineDetails(session)
+        var isBusy = session.status === 'BUSY' || session.status === 'RUNNING'
+        var statusLabel = (session.stale || colab.stale ? '缓存 · ' : '') + (session.status === 'BUSY' ? '运行中' : (session.status || '活跃'))
+        var metaParts = [session.account]
+        if (machine.specs.length) metaParts.push(machine.specs.join(' · '))
+        else if (session.shape) metaParts.push(session.shape)
+        if (session.endpoint) metaParts.push(session.endpoint)
+        return h('div', { class: 'session-card' + (isBusy ? ' busy' : '') },
+          h('div', { class: 'row between' },
+            h('span', { class: 'sm weight-semibold truncate', title: session.name }, session.name),
+            h('span', { class: 'row', style: { gap: '4px' } },
+              badge(machine.model, 'accent'),
+              badge(statusLabel, isBusy ? 'warning' : 'neutral'))),
+          h('div', { class: 'xs muted truncate', title: metaParts.join(' · ') }, metaParts.join(' · ')),
+          session.running ? h('div', { class: 'xs tone-warning truncate', title: session.running }, '正在执行 · ' + session.running) : null)
+      })))
+    } else {
+      blockChildren.push(h('div', { class: 'sessions-empty' },
+        h('span', {}, '当前无运行中会话'),
+        summary.uncertain ? h('span', { class: 'tone-warning' }, '部分状态待确认') : null))
+    }
+    groupErrors.forEach(function (g) {
+      blockChildren.push(h('div', { class: 'xs tone-warning' }, g.alias + ' 会话：' + g.error))
+    })
+    return h('div', { class: 'sessions-section' }, blockChildren)
+  }
+
   function renderColab(colab, summary) {
     var totalAccounts = (colab.accounts || []).length
     var allDisabled = totalAccounts > 0 && summary.enabledCount === 0
     var zeroAccounts = totalAccounts === 0
     var remaining = estimateRemaining(colab)
-    var running = summary.sessions.filter(function (s) { return s.status === 'BUSY' })
 
     var statusTone = colab.stale ? 'warning'
       : allDisabled ? 'neutral'
@@ -927,24 +1033,24 @@
           h('div', { class: 'sub' }, hint)))
     ]
 
-    if (zeroAccounts && !state.open.colab) {
+    // Dedicated always-visible Active Sessions block (strictly separated from Account Management)
+    if (!zeroAccounts) {
+      children.push(renderSessionsBlock(colab, summary))
+    } else if (!state.open.colab) {
       children.push(h('div', { class: 'empty' },
         h('div', { class: 'title' }, '尚未配置 Colab 账号'),
         h('div', {}, '添加一个或多个 Colab 账号即可查看 CU 余额，并交由 Orca 自动选卡训练。'),
         h('button', {
           class: 'btn sm solid', type: 'button',
-          onclick: function () { state.open.colab = true; state.addAccountOpen = true; render() }
+          onclick: function () {
+            state.open.colab = true
+            state.addAccountOpen = true
+            state.userTouchedUi = true
+            persistUiState()
+            render()
+          }
         }, icon('plus'), '添加首个 Colab 账号')))
     }
-
-    running.forEach(function (session) {
-      var machine = machineDetails(session)
-      children.push(h('div', { class: 'soft bordered' },
-        h('div', { class: 'row between' },
-          h('span', { class: 'sm weight-semibold truncate' }, session.name),
-          h('span', { class: 'row', style: { gap: '5px' } }, badge(machine.model, 'accent'), badge('运行中', 'warning'))),
-        session.running ? h('div', { class: 'xs muted truncate' }, '正在执行 · ' + session.running) : null))
-    })
 
     if (colab.error && !(zeroAccounts && colab.configured === false)) {
       children.push(h('div', { class: 'xs tone-warning' }, colab.error))
@@ -952,9 +1058,9 @@
 
     var accountDesc = totalAccounts === 0
       ? '点击展开添加账号与授权'
-      : summary.enabledCount + ' 个启用' + (summary.disabledCount ? ' · ' + summary.disabledCount + ' 个停用' : '') + ' · ' + summary.sessions.length + ' 个会话'
+      : summary.enabledCount + ' 个启用' + (summary.disabledCount ? ' · ' + summary.disabledCount + ' 个停用' : '') + ' · 开关与新增管理'
 
-    children.push(collapsible('colab', '账号管理与会话明细', accountDesc, function () {
+    children.push(collapsible('colab', '账号管理', accountDesc, function () {
       var rows = []
       if (state.accountError && !state.addAccountOpen) {
         rows.push(h('div', { class: 'xs tone-danger' }, state.accountError))
@@ -964,58 +1070,60 @@
           h('div', { class: 'title' }, '暂无 Colab 账号'),
           h('div', {}, '点击下方「添加新账号」绑定你的首个 Google Colab 账号。')))
       }
-      (colab.accounts || []).forEach(function (a) {
-        var isEnabled = a.enabled !== false
-        var rem = accountRemaining(a)
-        var saving = Boolean(state.accountSaving[a.alias])
-        var title = a.label ? a.label + ' (' + a.alias + ')' : a.alias
-        var subtitle = !isEnabled
-          ? (a.email ? a.email + ' · ' : '') + '已停用 · 跳过余额与会话拉取'
-          : a.unauthenticated
-            ? '未授权登录 · 点击右侧授权按钮完成 OAuth'
-            : (a.email ? a.email + ' · ' : '') + (a.active === null ? '实例数未知' : a.active + ' 实例') + ' · ' +
-              (a.rate === null ? '速率未知' : a.rate.toFixed(2) + ' CU/h') + ' · ' + accountTimeText(rem)
-        var confirming = state.confirmRemoveAccount === a.alias
-        var controls = []
-        if (!isEnabled) {
-          controls.push(h('span', { class: 'pill-tag' }, '已停用'))
-        } else if (a.unauthenticated) {
-          controls.push(h('button', {
-            class: 'btn xs outline', type: 'button',
-            onclick: function () { triggerLogin(a.alias) }
-          }, icon('key'), '授权'))
-        } else {
-          controls.push(badge(a.balance === null ? '未知' : a.balance.toFixed(2) + ' CU', 'accent'))
-        }
-        controls.push(toggleSwitch(isEnabled, (isEnabled ? '停用账号 ' : '启用账号 ') + a.alias, saving, function () {
-          toggleAccount(a.alias, !isEnabled)
-        }))
-        if (confirming) {
-          controls.push(h('button', {
-            class: 'btn xs solid', type: 'button', disabled: saving,
-            onclick: function () { removeAccount(a.alias) }
-          }, '确认'))
-          controls.push(h('button', {
-            class: 'btn xs ghost', type: 'button',
-            onclick: function () { state.confirmRemoveAccount = null; render() }
-          }, '取消'))
-        } else {
-          controls.push(h('button', {
-            class: 'btn icon danger-ghost', type: 'button',
-            'aria-label': '移除账号 ' + a.alias,
-            title: '从列表移除（不删除本机凭据库令牌）',
-            disabled: saving,
-            onclick: function () { state.confirmRemoveAccount = a.alias; render() }
-          }, icon('trash')))
-        }
-        rows.push(h('div', { class: 'account-row' + (isEnabled ? '' : ' disabled') },
-          h('div', { class: 'col grow' },
-            h('div', { class: 'row', style: { gap: '5px' } },
-              h('span', { class: 'sm weight-medium truncate', title: title }, title),
-              a.unauthenticated && isEnabled ? h('span', { class: 'pill-tag warning' }, '待登录') : null),
-            h('div', { class: 'xs muted truncate', title: subtitle }, subtitle)),
-          h('div', { class: 'account-controls' }, controls)))
-      })
+      if (totalAccounts > 0) {
+        rows.push(h('div', { class: 'account-list' }, (colab.accounts || []).map(function (a) {
+          var isEnabled = a.enabled !== false
+          var rem = accountRemaining(a)
+          var saving = Boolean(state.accountSaving[a.alias])
+          var title = a.label ? a.label + ' (' + a.alias + ')' : a.alias
+          var subtitle = !isEnabled
+            ? (a.email ? a.email + ' · ' : '') + '已停用 · 跳过拉取'
+            : a.unauthenticated
+              ? '未授权登录 · 点击右侧授权'
+              : (a.email ? a.email + ' · ' : '') + (a.active === null ? '实例未知' : a.active + ' 实例') + ' · ' +
+                (a.rate === null ? '速率未知' : a.rate.toFixed(2) + ' CU/h') + ' · ' + accountTimeText(rem)
+          var confirming = state.confirmRemoveAccount === a.alias
+          var controls = []
+          if (!isEnabled) {
+            controls.push(h('span', { class: 'pill-tag' }, '已停用'))
+          } else if (a.unauthenticated) {
+            controls.push(h('button', {
+              class: 'btn xs outline', type: 'button',
+              onclick: function () { triggerLogin(a.alias) }
+            }, icon('key'), '授权'))
+          } else {
+            controls.push(badge(a.balance === null ? '未知' : a.balance.toFixed(2) + ' CU', 'accent'))
+          }
+          controls.push(toggleSwitch(isEnabled, (isEnabled ? '停用账号 ' : '启用账号 ') + a.alias, saving, function () {
+            toggleAccount(a.alias, !isEnabled)
+          }))
+          if (confirming) {
+            controls.push(h('button', {
+              class: 'btn xs solid', type: 'button', disabled: saving,
+              onclick: function () { removeAccount(a.alias) }
+            }, '确认'))
+            controls.push(h('button', {
+              class: 'btn xs ghost', type: 'button',
+              onclick: function () { state.confirmRemoveAccount = null; render() }
+            }, '取消'))
+          } else {
+            controls.push(h('button', {
+              class: 'btn icon danger-ghost', type: 'button',
+              'aria-label': '移除账号 ' + a.alias,
+              title: '从列表移除（不删除本机凭据库令牌）',
+              disabled: saving,
+              onclick: function () { state.confirmRemoveAccount = a.alias; render() }
+            }, icon('trash')))
+          }
+          return h('div', { class: 'account-row' + (isEnabled ? '' : ' disabled') },
+            h('div', { class: 'col grow' },
+              h('div', { class: 'row', style: { gap: '5px' } },
+                h('span', { class: 'sm weight-medium truncate', title: title }, title),
+                a.unauthenticated && isEnabled ? h('span', { class: 'pill-tag warning' }, '待登录') : null),
+              h('div', { class: 'xs muted truncate', title: subtitle }, subtitle)),
+            h('div', { class: 'account-controls' }, controls))
+        })))
+      }
 
       if (state.loginBanner) {
         var lb = state.loginBanner
@@ -1049,25 +1157,6 @@
         }, icon('plus'), '添加新账号'))
       }
 
-      if (summary.sessions.length) {
-        rows.push(h('div', { class: 'sep' }))
-        rows.push(h('div', { class: 'xs weight-semibold muted' }, '活跃会话'))
-        summary.sessions.forEach(function (session) {
-          var machine = machineDetails(session)
-          rows.push(h('div', { class: 'soft bordered' },
-            h('div', { class: 'row between' },
-              h('span', { class: 'sm weight-semibold truncate' }, session.name),
-              h('span', { class: 'row', style: { gap: '5px' } },
-                badge(machine.model, 'accent'),
-                badge((session.stale || colab.stale ? '缓存 · ' : '') + (session.status || '状态未知'), session.status === 'BUSY' ? 'warning' : 'neutral'))),
-            machine.specs.length ? h('div', { class: 'xs muted' }, machine.specs.join(' · ') + ' · 标称') : null,
-            h('div', { class: 'xs muted truncate' }, session.account + ' · ' + (session.shape || '规格未知') + ' · ' + (session.variant || '类型未知') + ' · ' + session.endpoint),
-            session.status === 'BUSY' && session.running ? h('div', { class: 'xs tone-warning truncate' }, '正在执行 · ' + session.running) : null))
-        })
-      }
-      (colab.sessionGroups || []).filter(function (g) { return g.error }).forEach(function (g) {
-        rows.push(h('div', { class: 'xs tone-warning' }, g.alias + '：' + g.error))
-      })
       return rows
     }))
 
@@ -1204,7 +1293,13 @@
           var count = recentEntriesForKind(local, option).length
           return h('button', {
             class: 'btn xs ' + (selected ? 'solid' : 'outline'), type: 'button', 'aria-pressed': String(selected),
-            onclick: function () { state.recentKind = option; state.showAll = false; render() }
+            onclick: function () {
+              state.recentKind = option
+              state.showAll = false
+              state.userTouchedUi = true
+              persistUiState()
+              render()
+            }
           }, (option === 'all' ? '全部' : KIND_LABEL[option]) + ' ' + count)
         })))
 
@@ -1273,7 +1368,12 @@
       if (filtered.length > 5) {
         rows.push(h('button', {
           class: 'btn ghost sm', type: 'button',
-          onclick: function () { state.showAll = !all; render() }
+          onclick: function () {
+            state.showAll = !all
+            state.userTouchedUi = true
+            persistUiState()
+            render()
+          }
         }, icon(all ? 'collapse' : 'expand'), all ? '收起记录' : '查看全部 ' + filtered.length + ' 条'))
       }
       return rows
@@ -1332,7 +1432,7 @@
       if (roots.length === 0) {
         rows.push(emptyState('尚未添加本地产出目录', '点击上方「选择文件夹」可连续添加多个目录，Colab 产出的成片、图像与日志会统一汇总展示。'))
       } else {
-        rows.push(h('div', { class: 'col' }, roots.map(function (root) {
+        rows.push(h('div', { class: 'root-list' }, roots.map(function (root) {
           var saving = Boolean(state.rootSaving[root.path])
           var meta = !root.enabled
             ? '已停用 · 跳过扫描'
@@ -1507,6 +1607,7 @@
   }
 
   function setup() {
+    readLocalUiState()
     orca.plugin.on('snapshot.updated', function (next) { receive(next, false) })
     setInterval(function () {
       if (document.visibilityState !== 'hidden' && !loading) load(false)
@@ -1515,6 +1616,7 @@
     window.addEventListener('keydown', function (event) {
       if (event.key === 'Escape' && state.modal) closeModal()
     })
+    restoreWorkerUiState()
     load(false)
   }
 

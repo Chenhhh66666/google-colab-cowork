@@ -119,6 +119,18 @@ export type FolderPickResult = {
   cancelled: boolean
   error?: string
 }
+export type PanelUiState = {
+  open: {
+    colab: boolean
+    drive: boolean
+    recent: boolean
+    local: boolean
+    guide: boolean
+  }
+  guideTouched?: boolean
+  recentKind?: 'all' | RecentKind
+  showAll?: boolean
+}
 export type DoctorCheck = {
   id: string
   label: string
@@ -170,6 +182,8 @@ declare module 'orca' {
     'drive.initSubfolders': { output: { created: string[]; existing: string[]; failed: { name: string; error: string }[] } }
     'cowork.doctor': { output: DoctorReport }
     'cowork.installSkills': { output: InstalledSkillsStatus & { installedNow: string[] } }
+    'ui.getState': { output: PanelUiState | null }
+    'ui.setState': { input: PanelUiState; output: PanelUiState }
   }
   interface PluginPanelEvents { 'snapshot.updated': Snapshot }
 }

@@ -1,5 +1,5 @@
 import { assert, test } from 'orca/testing'
-import { cacheFilePath, collectSnapshot, initDriveSubfolders, installBundledSkills, LIBRARY_MIN_INTERVAL_MS, parseColabx, parseDriveList, parseQuota, parseSessions, quotaFailure, QUOTA_MIN_INTERVAL_MS, QUOTA_RATE_LIMIT_COOLDOWN_MS, readConfig, readLibrary, readQuota, runCommand, runtimeConfigFilePath, writeRuntimeConfig } from './worker'
+import { cacheFilePath, collectSnapshot, initDriveSubfolders, installBundledSkills, LIBRARY_MIN_INTERVAL_MS, parseColabx, parseDriveList, parseQuota, parseSessions, quotaFailure, QUOTA_MIN_INTERVAL_MS, QUOTA_RATE_LIMIT_COOLDOWN_MS, readConfig, readLibrary, readQuota, readUiState, runCommand, runtimeConfigFilePath, sanitizeUiState, uiStateFilePath, writeRuntimeConfig, writeUiState } from './worker'
 import { DEFAULT_CONFIG, MAX_RECENT_LIMIT, MIN_RECENT_LIMIT, mergeConfiguredAccounts, parseConfig, serializeColabAccountsConfig, serializeLocalRoots, type Config } from './config'
 import { cacheSnapshot } from './cache'
 import { createSnapshotService } from './snapshot-service'
@@ -521,4 +521,51 @@ test('bundled MCP server exposes Colab training & Drive model library tools and 
     else process.env.COLAB_COWORK_CONFIG = prevEnv
     await rm(tempDir, { recursive: true, force: true })
   }
+})
+
+test('UI collapsible state persists outside the plugin folder and sanitizes untrusted keys', async () => {
+  const pluginRoot = fileURLToPath(new URL('.', import.meta.url))
+  const relUi = relative(pluginRoot, uiStateFilePath())
+  assert.ok(isAbsolute(relUi) || relUi.startsWith('..'), 'ui-state.json must stay outside the plugin folder')
+
+  const tempDir = await mkdtemp(join(tmpdir(), 'colab-cowork-uistate-'))
+  try {
+    const filePath = join(tempDir, 'ui-state.json')
+    assert.equal(await readUiState(filePath), null)
+
+    const saved = await writeUiState({
+      open: { colab: true, drive: false, recent: true, local: true, guide: false, extra: true },
+      guideTouched: true,
+      recentKind: 'video',
+      showAll: true,
+      injected: 'strip-me'
+    }, filePath)
+    assert.deepEqual(saved, {
+      open: { colab: true, drive: false, recent: true, local: true, guide: false },
+      guideTouched: true,
+      recentKind: 'video',
+      showAll: true
+    })
+    assert.equal((saved as any).injected, undefined)
+
+    const restored = await readUiState(filePath)
+    assert.deepEqual(restored, saved)
+    assert.equal(sanitizeUiState('invalid'), null)
+    assert.equal(sanitizeUiState({ open: { colab: true }, recentKind: 'unknown-kind' })?.recentKind, undefined)
+  } finally {
+    await rm(tempDir, { recursive: true, force: true })
+  }
+})
+
+test('panel separates active sessions from account management and wires dual-layer UI state persistence', async () => {
+  const panelJs = await readFile(fileURLToPath(new URL('./panel.js', import.meta.url)), 'utf8')
+  const panelCss = await readFile(fileURLToPath(new URL('./panel.css', import.meta.url)), 'utf8')
+  assert.match(panelJs, /function renderSessionsBlock/)
+  assert.match(panelJs, /collapsible\('colab', '账号管理'/)
+  assert.match(panelJs, /ui\.getState/)
+  assert.match(panelJs, /ui\.setState/)
+  assert.match(panelJs, /UI_STATE_STORAGE_KEY/)
+  assert.match(panelJs, /account-list/)
+  assert.match(panelCss, /\.sessions-section\s*\{/)
+  assert.match(panelCss, /\.account-list,\s*\.root-list\s*\{/)
 })

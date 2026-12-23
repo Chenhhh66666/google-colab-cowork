@@ -10,7 +10,7 @@ import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-const SERVER_INFO = { name: 'colab-cowork', version: '1.4.0' }
+const SERVER_INFO = { name: 'colab-cowork', version: '1.4.1' }
 const PROTOCOL_VERSION = '2024-11-05'
 const TOOLS_DIR = dirname(fileURLToPath(import.meta.url))
 const COWORK_PY = join(TOOLS_DIR, 'cowork.py')

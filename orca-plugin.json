@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "google-colab-cowork",
   "name": "Google Colab Cowork",
-  "version": "1.4.0",
+  "version": "1.4.1",
   "description": "Google Colab Cowork：Orca 侧边栏工作台与 Agent 协作套件。支持多 Colab 账号独立开关与快捷添加授权、Google Drive 模型库配额与子目录管理、多目录本地产出聚合与可配置展示条数及媒体预览，并内置 Colab 训练与 Drive 存模型 MCP 工具和新手引导。",
   "author": {
     "name": "Chenhhh66666",

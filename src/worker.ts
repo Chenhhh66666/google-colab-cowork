@@ -1,14 +1,14 @@
 import type { OrcaWorkerApi } from 'orca/worker'
 import { execFile, spawn } from 'node:child_process'
 import { existsSync } from 'node:fs'
-import { copyFile, mkdir, open, rename, unlink } from 'node:fs/promises'
+import { copyFile, mkdir, open, readFile, rename, unlink } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { setTimeout as wait } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 import type {
   ColabAccount, ColabData, ColabSession, DoctorCheck, DoctorReport,
-  DriveData, DriveEntry, DriveFolderUsage, DriveQuota, InstalledSkillsStatus, LoginLaunchResult, Snapshot
+  DriveData, DriveEntry, DriveFolderUsage, DriveQuota, InstalledSkillsStatus, LoginLaunchResult, PanelUiState, RecentKind, Snapshot
 } from './protocol'
 import { readLocal, readLocalRoots } from './local'
 import { openMediaFile, readPreviewChunk } from './preview'
@@ -851,6 +851,65 @@ export function runtimeConfigFilePath(): string {
   return join(userCacheDir(), 'runtime-config.json')
 }
 
+/**
+ * Lightweight panel UI state (collapsible open/closed flags & active filter) kept in the user
+ * cache folder so switching away from the sidebar panel and back never resets expanded sections.
+ */
+export function uiStateFilePath(): string {
+  return join(userCacheDir(), 'ui-state.json')
+}
+
+const VALID_RECENT_KINDS = new Set<string>(['all', 'video', 'audio', 'image', 'record', 'document'])
+
+export function sanitizeUiState(value: unknown): PanelUiState | null {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null
+  const raw = value as Record<string, unknown>
+  const openRaw = raw.open
+  if (!openRaw || typeof openRaw !== 'object' || Array.isArray(openRaw)) return null
+  const o = openRaw as Record<string, unknown>
+  const kind = typeof raw.recentKind === 'string' && VALID_RECENT_KINDS.has(raw.recentKind)
+    ? raw.recentKind as ('all' | RecentKind)
+    : undefined
+  return {
+    open: {
+      colab: o.colab === true,
+      drive: o.drive === true,
+      recent: o.recent === true,
+      local: o.local === true,
+      guide: o.guide === true
+    },
+    ...(typeof raw.guideTouched === 'boolean' ? { guideTouched: raw.guideTouched } : {}),
+    ...(kind ? { recentKind: kind } : {}),
+    ...(typeof raw.showAll === 'boolean' ? { showAll: raw.showAll } : {})
+  }
+}
+
+let uiStateWriteSerial = 0
+export async function readUiState(targetPath = uiStateFilePath()): Promise<PanelUiState | null> {
+  try {
+    const raw = JSON.parse(await readFile(targetPath, 'utf8'))
+    return sanitizeUiState(raw?.state ?? raw)
+  } catch {
+    return null
+  }
+}
+
+export async function writeUiState(input: unknown, targetPath = uiStateFilePath()): Promise<PanelUiState> {
+  const clean = sanitizeUiState(input)
+  if (!clean) throw new Error('界面状态格式无效')
+  const content = JSON.stringify({ version: 1, updatedAt: Date.now(), state: clean })
+  await mkdir(dirname(targetPath), { recursive: true })
+  const temporary = `${targetPath}.${process.pid}-${Date.now()}-${++uiStateWriteSerial}.tmp`
+  try {
+    const file = await open(temporary, 'wx', 0o600)
+    try { await file.writeFile(content, 'utf8'); await file.sync() } finally { await file.close() }
+    await rename(temporary, targetPath)
+  } finally {
+    await unlink(temporary).catch(() => undefined)
+  }
+  return clean
+}
+
 let runtimeWriteSerial = 0
 export async function writeRuntimeConfig(config: Config, targetPath = runtimeConfigFilePath()): Promise<void> {
   const accounts = mergeConfiguredAccounts(config)
@@ -1109,6 +1168,9 @@ export default function activate(orca: OrcaWorkerApi): void {
   })
 
   orca.panels.handle('cowork.installSkills', async () => installBundledSkills())
+
+  orca.panels.handle('ui.getState', async () => readUiState())
+  orca.panels.handle('ui.setState', async input => writeUiState(input))
 
   // Palette commands
   orca.commands.register('colab-cowork.refresh', async () => {

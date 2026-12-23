@@ -7,7 +7,7 @@
 **把 Google Colab 多账号算力调度、Google Drive 模型库存储与本地多目录产出预览，整合成一套「装完即会用、跑完自动停机核账」的开源闭环工作流。**
 
 <p>
-  <img src="https://img.shields.io/badge/Version-v1.4.0-4f7cff?style=flat-square&logo=github" alt="Version v1.4.0" />
+  <img src="https://img.shields.io/badge/Version-v1.4.1-4f7cff?style=flat-square&logo=github" alt="Version v1.4.1" />
   <img src="https://img.shields.io/badge/Orca-%E2%89%A5%201.4.276-6366f1?style=flat-square" alt="Orca >= 1.4.276" />
   <img src="https://img.shields.io/badge/MCP-Built--in%20(7%20Tools)-10b981?style=flat-square" alt="MCP Built-in" />
   <img src="https://img.shields.io/badge/Agent%20Skills-%C3%972%20Bundled-f59e0b?style=flat-square" alt="Agent Skills x2" />
@@ -44,7 +44,8 @@
 
 ## ✨ 核心亮点
 
-- 🎛️ **Colab 多账号总览 & 单账号独立开关**：合计所有已启用账号的 CU 余额与预计剩余时长；每个账号右侧自带独立开关，**停用即彻底跳过余额与会话拉取**，不浪费请求；面板内可直接添加新账号并一键唤起 OAuth 授权终端。
+- 🎛️ **活跃会话独立常驻 & 账号管理紧凑分离**：Colab 卡片中「活跃会话」独立常驻直出（GPU/VRAM/状态/运行脚本一目了然），下方独立为紧凑「账号管理」折叠区；每账号独立开关，**停用即跳过拉取**，并支持面板内新增与一键 OAuth 授权。
+- 🧠 **展开/折叠状态双保险持久化**：侧边栏各区块的展开/收起状态同步持久化到本地缓存（`localStorage` + 用户缓存目录 `ui-state.json`），切换到 Orca 其他面板再切回 100% 保持原有展开态。
 - ☁️ **Google Drive 模型库治理**：实时查看账号总存储配额、模型库分目录占用与文件清单；支持**一键初始化标准模型子目录**（`diffusion_models / text_encoders / loras / vae / checkpoints`）；内置节流与 429/403 限流自动冷却。
 - 📂 **本地多目录产出聚合 & 媒体内嵌预览**：跨平台系统**原生多选目录弹窗** + 手动输入双通道，每目录独立开关，100% 兼容旧版单目录配置；支持缩略图、图像/GIF 放大查看与音视频直接播放。
 - 🎬 **展示条数自由调 + 五大分类保底防挤出**：支持 `24 / 50 / 100 / 200` 档位与 `5–200` 自定义上限；内置按类型保底扫描池，批量生成数百张图片时也不会把视频、音频、记录、文档挤出列表。
