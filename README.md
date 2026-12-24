@@ -7,7 +7,7 @@
 **把 Google Colab 多账号算力调度、Google Drive 模型库存储与本地多目录产出预览，整合成一套「装完即会用、跑完自动停机核账」的开源闭环工作流。**
 
 <p>
-  <img src="https://img.shields.io/badge/Version-v1.4.2-4f7cff?style=flat-square&logo=github" alt="Version v1.4.2" />
+  <img src="https://img.shields.io/badge/Version-v1.4.3-4f7cff?style=flat-square&logo=github" alt="Version v1.4.3" />
   <img src="https://img.shields.io/badge/Orca-%E2%89%A5%201.4.276-6366f1?style=flat-square" alt="Orca >= 1.4.276" />
   <img src="https://img.shields.io/badge/MCP-Built--in%20(7%20Tools)-10b981?style=flat-square" alt="MCP Built-in" />
   <img src="https://img.shields.io/badge/Agent%20Skills-%C3%972%20Bundled-f59e0b?style=flat-square" alt="Agent Skills x2" />

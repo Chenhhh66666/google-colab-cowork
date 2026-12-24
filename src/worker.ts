@@ -1004,6 +1004,11 @@ export function seedManagedAccounts(config: Config, snapshot: Snapshot | null): 
     }))
 }
 
+/** Strip any undefined-valued properties so every worker response is strict JSON. */
+function plainJson<T>(value: T): T {
+  return value === undefined ? value : JSON.parse(JSON.stringify(value)) as T
+}
+
 async function applySettingsMutation(orca: OrcaWorkerApi, mutate: (config: Config) => Promise<void>): Promise<Snapshot> {
   const config = await readConfig(orca, 2)
   suppressSettingsChangeUntil = Date.now() + 1200
@@ -1015,6 +1020,8 @@ async function applySettingsMutation(orca: OrcaWorkerApi, mutate: (config: Confi
 }
 
 export default function activate(orca: OrcaWorkerApi): void {
+  lastSnapshot = null
+  suppressSettingsChangeUntil = 0
   service = createSnapshotService({
     cache: fileSnapshotCache(cacheFilePath()),
     refresh: async (previous, signal) => {
@@ -1075,11 +1082,12 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   // Feature 2: Add new Colab account (with duplicate guard, zero-config bundled colabx auto-fill, optional login launch)
   orca.panels.handle('colab.addAccount', async input => {
-    const alias = typeof input?.alias === 'string' ? input.alias.trim() : ''
-    if (!isValidAlias(alias)) throw new Error('账号别名仅支持字母、数字、点、下划线和连字符（1–64 位），例如 acc3。')
-    const label = typeof input?.label === 'string' ? input.label.trim().slice(0, 64) : ''
-    const email = typeof input?.email === 'string' ? input.email.trim().slice(0, 128) : ''
-    const customColabx = typeof input?.colabxPath === 'string' ? input.colabxPath.trim() : ''
+    const raw = input && typeof input === 'object' ? input : ({} as { alias?: unknown; label?: unknown; email?: unknown; colabxPath?: unknown; useBundledColabx?: unknown; startLogin?: unknown })
+    const alias = typeof raw.alias === 'string' ? raw.alias.trim() : ''
+    if (!isValidAlias(alias)) throw new Error('账号别名仅支持字母、数字、点、下划线和连字符（1–64 位），例如 acc1、pro1。')
+    const label = typeof raw.label === 'string' ? raw.label.trim().slice(0, 64) : ''
+    const email = typeof raw.email === 'string' ? raw.email.trim().slice(0, 128) : ''
+    const customColabx = typeof raw.colabxPath === 'string' ? raw.colabxPath.trim() : ''
     let login: LoginLaunchResult | undefined
 
     const snapshot = await applySettingsMutation(orca, async config => {
@@ -1090,8 +1098,10 @@ export default function activate(orca: OrcaWorkerApi): void {
       if (!config.colabxPath) {
         if (customColabx) {
           await orca.settings.set('colabxPath', customColabx)
-        } else if (input?.useBundledColabx !== false && existsSync(bundledColabxPath())) {
+        } else if (raw.useBundledColabx !== false && existsSync(bundledColabxPath())) {
           await orca.settings.set('colabxPath', bundledColabxPath())
+        } else {
+          throw new Error('未配置 colabx.py 路径：请填写 colabx.py 完整路径，或启用插件内置 tools/colabx.py。')
         }
       }
       list.push({
@@ -1102,12 +1112,12 @@ export default function activate(orca: OrcaWorkerApi): void {
         driver: 'colabx'
       })
       await orca.settings.set('colabAccountsConfig', serializeColabAccountsConfig(list))
-      if (input?.startLogin) {
+      if (raw.startLogin) {
         const updatedConfig = parseConfig(await orca.settings.get())
         login = launchColabLogin(updatedConfig, alias)
       }
     })
-    return { snapshot, ...(login ? { login } : {}) }
+    return plainJson({ snapshot, ...(login ? { login } : {}) })
   })
 
   orca.panels.handle('colab.removeAccount', async input => {
@@ -1126,28 +1136,29 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('colab.login', async input => {
     const alias = typeof input?.alias === 'string' ? input.alias.trim() : ''
     const config = await readConfig(orca, 2)
-    return launchColabLogin(config, alias)
+    return plainJson(launchColabLogin(config, alias))
   })
 
   // Feature 3: Native multi-folder picker + multi-root local workspace management
-  orca.panels.handle('local.pickFolders', async (_input, context) => pickFolders({ signal: context.signal }))
+  orca.panels.handle('local.pickFolders', async (_input, context) => plainJson(await pickFolders({ signal: context.signal })))
 
   orca.panels.handle('local.addRoots', async input => {
-    const rawPaths = Array.isArray(input?.paths) ? input.paths : []
-    const customLabel = typeof input?.label === 'string' ? input.label.trim().slice(0, 64) : ''
+    const raw = input && typeof input === 'object' ? input : ({} as { paths?: unknown; label?: unknown })
+    const rawPaths = Array.isArray(raw.paths) ? raw.paths : []
+    const validPaths = rawPaths.filter((candidate): candidate is string => typeof candidate === 'string' && candidate.trim().length > 0).map(p => p.trim())
+    if (!validPaths.length) throw new Error('请提供至少一个有效的本地目录路径。')
+    const customLabel = typeof raw.label === 'string' ? raw.label.trim().slice(0, 64) : ''
     let added = 0, skipped = 0
     const snapshot = await applySettingsMutation(orca, async config => {
       const current = effectiveLocalRoots(config).map(r => ({ ...r }))
       const existingKeys = new Set(current.map(r => normalizePathKey(r.path)))
-      for (const candidate of rawPaths) {
-        if (typeof candidate !== 'string' || !candidate.trim()) continue
-        const trimmed = candidate.trim()
+      for (const trimmed of validPaths) {
         const key = normalizePathKey(trimmed)
         if (!key || existingKeys.has(key)) { skipped++; continue }
         existingKeys.add(key)
         current.push({
           path: trimmed,
-          label: rawPaths.length === 1 && customLabel ? customLabel : folderLabel(trimmed),
+          label: validPaths.length === 1 && customLabel ? customLabel : folderLabel(trimmed),
           enabled: true
         })
         added++
@@ -1156,7 +1167,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         await orca.settings.set('localRoots', serializeLocalRoots(current))
       }
     })
-    return { snapshot, added, skipped }
+    return plainJson({ snapshot, added, skipped })
   })
 
   orca.panels.handle('local.toggleRoot', async input => {
@@ -1202,18 +1213,18 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (outcome.created.length) {
       void service?.get(true).catch(() => undefined)
     }
-    return outcome
+    return plainJson(outcome)
   })
 
   orca.panels.handle('cowork.doctor', async (_input, context) => {
     const config = await readConfig(orca, 2)
-    return runDoctor(config, runCommand, context.signal)
+    return plainJson(await runDoctor(config, runCommand, context.signal))
   })
 
-  orca.panels.handle('cowork.installSkills', async () => installBundledSkills())
+  orca.panels.handle('cowork.installSkills', async () => plainJson(await installBundledSkills()))
 
-  orca.panels.handle('ui.getState', async () => readUiState())
-  orca.panels.handle('ui.setState', async input => writeUiState(input))
+  orca.panels.handle('ui.getState', async () => plainJson(await readUiState()))
+  orca.panels.handle('ui.setState', async input => plainJson(await writeUiState(input)))
 
   // Palette commands
   orca.commands.register('colab-cowork.refresh', async () => {
@@ -1247,4 +1258,6 @@ export async function deactivate(): Promise<void> {
   settingsSubscription = undefined
   await service?.stop()
   service = undefined
+  lastSnapshot = null
+  suppressSettingsChangeUntil = 0
 }

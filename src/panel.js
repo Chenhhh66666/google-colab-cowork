@@ -129,8 +129,33 @@
   }
   function errText(error) {
     if (!error) return '操作失败'
-    if (typeof error === 'object' && typeof error.message === 'string' && error.message) return error.message
-    return String(error)
+    var code = typeof error === 'object' && typeof error.code === 'string' ? error.code : ''
+    var msg = typeof error === 'object' && typeof error.message === 'string' && error.message
+      ? error.message.trim()
+      : String(error).trim()
+    if (code === 'invalid_params' || /^(?:input:\s*)?Invalid input$/i.test(msg)) {
+      return '提交参数格式无效，请检查必填项后重试。'
+    }
+    if (code === 'timeout' || /^request timed out$/i.test(msg)) {
+      return '操作超时，请稍后重试。'
+    }
+    if (code === 'unavailable') return '插件后台服务正在启动，请稍后重试。'
+    if (code === 'consent_required') return '插件尚未启用或需要重新授权，请检查 Orca 插件设置。'
+    if (code === 'capability_denied') return '插件缺少所需权限，请在 Orca 设置 → 插件中确认授权。'
+    if (code === 'unknown_method') return '插件版本正在切换，请重新打开面板后重试。'
+    if (code === 'too_large') return '返回数据超过限制，请缩小范围后重试。'
+    if (code === 'cancelled') return '操作已取消。'
+    return msg || '操作失败'
+  }
+  function plainJson(value) {
+    if (value === undefined) return undefined
+    return JSON.parse(JSON.stringify(value))
+  }
+  function requestWorker(name, input, options) {
+    var cleanInput = input === undefined ? undefined : plainJson(input)
+    if (options !== undefined) return orca.plugin.request(name, cleanInput, options)
+    if (cleanInput !== undefined) return orca.plugin.request(name, cleanInput)
+    return orca.plugin.request(name)
   }
   function copyText(text, key) {
     var done = function () {
@@ -202,12 +227,12 @@
       if (window.localStorage) window.localStorage.setItem(UI_STATE_STORAGE_KEY, JSON.stringify(payload))
     } catch (e) { /* sandboxed storage unavailable */ }
     try {
-      orca.plugin.request('ui.setState', payload, { timeoutMs: 5000 }).catch(function () {})
+      requestWorker('ui.setState', payload, { timeoutMs: 5000 }).catch(function () {})
     } catch (e) { /* worker unavailable */ }
   }
   function restoreWorkerUiState() {
     try {
-      orca.plugin.request('ui.getState', undefined, { timeoutMs: 5000 }).then(function (saved) {
+      requestWorker('ui.getState', undefined, { timeoutMs: 5000 }).then(function (saved) {
         if (!saved || state.userTouchedUi) return
         if (applyUiState(saved)) {
           try {
@@ -422,7 +447,7 @@
     state.error = null
     render()
     try {
-      var answer = await orca.plugin.request('snapshot.get', force ? { force: true } : undefined, { timeoutMs: 95000 })
+      var answer = await requestWorker('snapshot.get', force ? { force: true } : undefined, { timeoutMs: 95000 })
       receive(answer, Boolean(force))
     } catch (error) {
       state.error = errText(error)
@@ -451,7 +476,7 @@
     state.accountError = null
     render()
     try {
-      var snap = await orca.plugin.request('colab.toggleAccount', { alias: alias, enabled: nextEnabled }, { timeoutMs: 60000 })
+      var snap = await requestWorker('colab.toggleAccount', { alias: alias, enabled: Boolean(nextEnabled) }, { timeoutMs: 60000 })
       receive(snap, true)
     } catch (error) {
       state.accountError = errText(error)
@@ -464,20 +489,40 @@
     if (state.accountBusy) return
     var f = state.addAccountForm
     var alias = String(f.alias || '').trim()
-    if (!alias) { state.accountError = '请填写账号别名（例如 acc1、render）。'; render(); return }
+    if (!alias) { state.accountError = '请填写账号别名（例如 acc1、pro1）。'; render(); return }
+    if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(alias)) {
+      state.accountError = '账号别名仅支持字母、数字、点、下划线和连字符（1–64 位），例如 acc1、pro1。'
+      render()
+      return
+    }
+    var colab = state.snapshot && state.snapshot.colab
+    var needsPath = Boolean(colab && colab.configured === false)
+    var canUseBundled = Boolean(colab && colab.canUseBundledColabx)
+    var useBundled = Boolean(f.useBundled && canUseBundled)
+    var colabxPath = String(f.colabxPath || '').trim()
+    if (needsPath && !useBundled && !colabxPath) {
+      state.accountError = canUseBundled
+        ? '请填写 colabx.py 完整路径，或勾选使用插件内置 tools/colabx.py。'
+        : '请填写 colabx.py 完整路径。'
+      render()
+      return
+    }
     state.accountBusy = true
     state.accountError = null
     render()
     try {
-      var res = await orca.plugin.request('colab.addAccount', {
+      var payload = {
         alias: alias,
-        label: String(f.label || '').trim() || undefined,
-        email: String(f.email || '').trim() || undefined,
         driver: 'colabx',
-        colabxPath: String(f.colabxPath || '').trim() || undefined,
         useBundledColabx: Boolean(f.useBundled),
         startLogin: Boolean(startLogin)
-      }, { timeoutMs: 60000 })
+      }
+      var label = String(f.label || '').trim()
+      if (label) payload.label = label
+      var email = String(f.email || '').trim()
+      if (email) payload.email = email
+      if (colabxPath && (!f.useBundled || !canUseBundled)) payload.colabxPath = colabxPath
+      var res = await requestWorker('colab.addAccount', payload, { timeoutMs: 60000 })
       state.addAccountForm = { alias: '', label: '', email: '', colabxPath: '', useBundled: true }
       state.addAccountOpen = false
       state.open.colab = true
@@ -499,7 +544,7 @@
     state.confirmRemoveAccount = null
     render()
     try {
-      var snap = await orca.plugin.request('colab.removeAccount', { alias: alias }, { timeoutMs: 60000 })
+      var snap = await requestWorker('colab.removeAccount', { alias: alias }, { timeoutMs: 60000 })
       receive(snap, true)
     } catch (error) {
       state.accountError = errText(error)
@@ -512,7 +557,7 @@
     state.accountError = null
     render()
     try {
-      var res = await orca.plugin.request('colab.login', { alias: alias }, { timeoutMs: 15000 })
+      var res = await requestWorker('colab.login', { alias: alias }, { timeoutMs: 15000 })
       state.loginBanner = res
     } catch (error) {
       state.accountError = errText(error)
@@ -528,14 +573,14 @@
     state.rootNotice = null
     render()
     try {
-      var picked = await orca.plugin.request('local.pickFolders', undefined, { timeoutMs: 120000 })
+      var picked = await requestWorker('local.pickFolders', undefined, { timeoutMs: 120000 })
       if (!picked.supported) {
         state.manualRootOpen = true
         state.rootError = picked.error || '当前环境不支持系统目录弹窗，请在下方手动输入路径。'
       } else if (picked.error) {
         state.rootError = picked.error
       } else if (!picked.cancelled && picked.paths && picked.paths.length) {
-        var added = await orca.plugin.request('local.addRoots', { paths: picked.paths }, { timeoutMs: 60000 })
+        var added = await requestWorker('local.addRoots', { paths: picked.paths }, { timeoutMs: 60000 })
         if (added && added.snapshot) receive(added.snapshot, true)
         state.open.local = true
         state.userTouchedUi = true
@@ -560,12 +605,15 @@
     state.rootNotice = null
     render()
     try {
-      var res = await orca.plugin.request('local.addRoots', {
-        paths: [pathValue],
-        label: String(state.manualRootForm.label || '').trim() || undefined
-      }, { timeoutMs: 60000 })
+      var payload = { paths: [pathValue] }
+      var labelValue = String(state.manualRootForm.label || '').trim()
+      if (labelValue) payload.label = labelValue
+      var res = await requestWorker('local.addRoots', payload, { timeoutMs: 60000 })
       state.manualRootForm = { path: '', label: '' }
       state.manualRootOpen = false
+      state.open.local = true
+      state.userTouchedUi = true
+      persistUiState()
       if (res && res.snapshot) receive(res.snapshot, true)
       state.rootNotice = res.added > 0 ? '已添加产出物目录并刷新扫描' : '该目录已在列表中'
     } catch (error) {
@@ -581,7 +629,7 @@
     state.rootError = null
     render()
     try {
-      var snap = await orca.plugin.request('local.toggleRoot', { path: rootPath, enabled: nextEnabled }, { timeoutMs: 60000 })
+      var snap = await requestWorker('local.toggleRoot', { path: rootPath, enabled: Boolean(nextEnabled) }, { timeoutMs: 60000 })
       receive(snap, true)
     } catch (error) {
       state.rootError = errText(error)
@@ -596,7 +644,7 @@
     state.rootError = null
     render()
     try {
-      var snap = await orca.plugin.request('local.removeRoot', { path: rootPath }, { timeoutMs: 60000 })
+      var snap = await requestWorker('local.removeRoot', { path: rootPath }, { timeoutMs: 60000 })
       receive(snap, true)
     } catch (error) {
       state.rootError = errText(error)
@@ -617,7 +665,7 @@
     state.rootError = null
     render()
     try {
-      var snap = await orca.plugin.request('local.setRecentLimit', { limit: num }, { timeoutMs: 60000 })
+      var snap = await requestWorker('local.setRecentLimit', { limit: num }, { timeoutMs: 60000 })
       state.customLimitInput = ''
       receive(snap, true)
     } catch (error) {
@@ -633,7 +681,7 @@
     state.driveInitNotice = null
     render()
     try {
-      var res = await orca.plugin.request('drive.initSubfolders', undefined, { timeoutMs: 60000 })
+      var res = await requestWorker('drive.initSubfolders', undefined, { timeoutMs: 60000 })
       var parts = []
       if (res.created && res.created.length) parts.push('新建 ' + res.created.join(' / '))
       if (res.existing && res.existing.length) parts.push('已存在 ' + res.existing.length + ' 个')
@@ -651,7 +699,7 @@
     state.doctorBusy = true
     render()
     try {
-      state.doctor = await orca.plugin.request('cowork.doctor', undefined, { timeoutMs: 20000 })
+      state.doctor = await requestWorker('cowork.doctor', undefined, { timeoutMs: 20000 })
     } catch (error) {
       state.skillsNotice = '环境检测失败：' + errText(error)
     } finally {
@@ -665,7 +713,7 @@
     state.skillsNotice = null
     render()
     try {
-      var res = await orca.plugin.request('cowork.installSkills', undefined, { timeoutMs: 15000 })
+      var res = await requestWorker('cowork.installSkills', undefined, { timeoutMs: 15000 })
       if (state.doctor) state.doctor.skillsStatus = res
       state.skillsNotice = '已安装 ' + (res.installedNow || []).join('、') + ' 到 ' + res.targetDir
     } catch (error) {
@@ -701,7 +749,7 @@
       var offset = 0
       var mime = ''
       for (;;) {
-        var chunk = await orca.plugin.request('preview.read', { path: path, offset: offset }, { timeoutMs: 30000 })
+        var chunk = await requestWorker('preview.read', { path: path, offset: offset }, { timeoutMs: 30000 })
         mime = chunk.mime
         record.total = chunk.size
         if (chunk.data) {
@@ -790,7 +838,7 @@
   async function openExternalMedia(path) {
     state.modalActionError = null
     try {
-      await orca.plugin.request('preview.open', { path: path })
+      await requestWorker('preview.open', { path: path })
     } catch (error) {
       state.modalActionError = errText(error)
     }

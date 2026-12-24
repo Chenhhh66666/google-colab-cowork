@@ -1,4 +1,6 @@
-import { assert, test } from 'orca/testing'
+import { assert, mockHost, mount, mountWorker, test } from 'orca/testing'
+import { host as panelHost } from 'orca'
+import * as workerModule from './worker'
 import { cacheFilePath, COLAB_SESSIONS_FALLBACK_TIMEOUT_MS, COLAB_STATUS_TIMEOUT_MS, collectSnapshot, initDriveSubfolders, installBundledSkills, LIBRARY_MIN_INTERVAL_MS, parseColabx, parseDriveList, parseQuota, parseSessions, quotaFailure, QUOTA_MIN_INTERVAL_MS, QUOTA_RATE_LIMIT_COOLDOWN_MS, readConfig, readLibrary, readQuota, readUiState, runCommand, runtimeConfigFilePath, sanitizeUiState, uiStateFilePath, writeRuntimeConfig, writeUiState } from './worker'
 import { DEFAULT_CONFIG, MAX_RECENT_LIMIT, MIN_RECENT_LIMIT, mergeConfiguredAccounts, parseConfig, serializeColabAccountsConfig, serializeLocalRoots, type Config } from './config'
 import { cacheSnapshot } from './cache'
@@ -638,4 +640,147 @@ test('session fallback uses generous timeout, skips 0-instance accounts, preserv
   const cachedInferred = cacheSnapshot(inferred)
   assert.equal(cachedInferred?.colab.sessionGroups[0].sessions[0].inferred, true)
   assert.equal(cachedInferred?.colab.sessionGroups[0].sessions[0].rate, 2.17)
+})
+
+test('panel routes every plugin.request through plainJson sanitization and translates host errors to Chinese', async () => {
+  const panelJs = await readFile(fileURLToPath(new URL('./panel.js', import.meta.url)), 'utf8')
+  const directCalls = panelJs.match(/orca\.plugin\.request\s*\(/g) ?? []
+  assert.equal(directCalls.length, 3, 'orca.plugin.request must only appear inside requestWorker wrapper')
+  assert.match(panelJs, /function plainJson\(value\)/)
+  assert.match(panelJs, /function requestWorker\(name, input, options\)/)
+  assert.equal(/\|\|\s*undefined/.test(panelJs), false, 'panel payloads must never embed undefined-valued object keys')
+  assert.match(panelJs, /code === 'invalid_params'/)
+
+  // Verify with Orca's real host schema validator: clean plain JSON succeeds with zero refusals.
+  const h = mockHost({
+    requests: {
+      'colab.addAccount': async () => ({ snapshot: emptySnapshot() }),
+      'local.addRoots': async () => ({ snapshot: emptySnapshot(), added: 1, skipped: 0 })
+    }
+  })
+  const p = await mount({
+    default: () => null,
+    setup: () => {
+      void (async () => {
+        await panelHost.call('plugin.request', {
+          name: 'colab.addAccount',
+          input: { alias: 'pro1', driver: 'colabx', useBundledColabx: true, startLogin: false },
+          timeoutMs: 60000
+        })
+        await panelHost.call('plugin.request', {
+          name: 'local.addRoots',
+          input: { paths: ['D:\\DemoOutputs'] },
+          timeoutMs: 60000
+        })
+      })()
+    }
+  }, { host: h })
+  await p.settled()
+  assert.deepEqual(h.refusals, [])
+  await p.unmount()
+})
+
+test('zero-config worker handlers accept omitted or blank optional fields and return friendly Chinese errors on invalid input', async () => {
+  const tempBase = await mkdtemp(join(tmpdir(), 'colab-cowork-zerocfg-'))
+  const prevLocalAppData = process.env.LOCALAPPDATA
+  const prevXdgCache = process.env.XDG_CACHE_HOME
+  process.env.LOCALAPPDATA = tempBase
+  process.env.XDG_CACHE_HOME = tempBase
+  const host = mockHost({ settings: {} })
+  const worker = await mountWorker(workerModule, { host })
+  try {
+    // 1) Zero-config addAccount with only required alias + bundled colabx (label/email/colabxPath omitted)
+    const first = await worker.request('colab.addAccount', {
+      alias: 'pro1',
+      driver: 'colabx',
+      useBundledColabx: true,
+      startLogin: false
+    })
+    assert.ok(first.snapshot.colab.accounts.some(a => a.alias === 'pro1'))
+    const savedAfterFirst = JSON.parse(String(host.data().settings.colabAccountsConfig))
+    assert.deepEqual(savedAfterFirst, [{ alias: 'pro1', enabled: true, driver: 'colabx' }])
+    assert.match(String(host.data().settings.colabxPath), /colabx\.py$/i)
+
+    // 2) Optional fields passed as empty/whitespace strings are accepted and stripped cleanly
+    const postsBeforeSecond = worker.posts.length
+    const second = await worker.request('colab.addAccount', {
+      alias: 'pro2',
+      label: '   ',
+      email: '',
+      colabxPath: '',
+      driver: 'colabx',
+      useBundledColabx: true,
+      startLogin: false
+    })
+    assert.ok(second.snapshot)
+    const savedAfterSecond = JSON.parse(String(host.data().settings.colabAccountsConfig))
+    assert.equal(savedAfterSecond.length, 2)
+    assert.equal(savedAfterSecond[1].alias, 'pro2')
+    assert.equal(savedAfterSecond[1].label, undefined)
+    assert.equal(savedAfterSecond[1].email, undefined)
+    // Wait for background refresh post if service returned cached refreshing snapshot immediately
+    if (!second.snapshot.colab.accounts.some(a => a.alias === 'pro2')) {
+      for (let i = 0; i < 40 && worker.posts.length <= postsBeforeSecond; i++) {
+        await new Promise(resolve => setTimeout(resolve, 100))
+      }
+      const latestPost = worker.posts[worker.posts.length - 1]?.payload as any
+      assert.ok(latestPost?.colab?.accounts?.some((a: any) => a.alias === 'pro2'))
+    }
+
+    // 3) Duplicate and invalid aliases produce friendly Chinese errors
+    await assert.rejects(
+      worker.request('colab.addAccount', { alias: 'pro1', useBundledColabx: true, startLogin: false }),
+      /已存在/
+    )
+    await assert.rejects(
+      worker.request('colab.addAccount', { alias: 'bad alias!', useBundledColabx: true, startLogin: false }),
+      /账号别名仅支持/
+    )
+
+    // 4) Manual local root addition with omitted or blank optional label succeeds cleanly
+    const dirA = join(tempBase, 'outputs-a')
+    const dirB = join(tempBase, 'outputs-b')
+    const addedA = await worker.request('local.addRoots', { paths: [dirA] })
+    assert.equal(addedA.added, 1)
+    const addedB = await worker.request('local.addRoots', { paths: [dirB], label: '   ' })
+    assert.equal(addedB.added, 1)
+    const savedRoots = JSON.parse(String(host.data().settings.localRoots))
+    assert.equal(savedRoots.length, 2)
+    assert.equal(savedRoots[0].label, 'outputs-a')
+    assert.equal(savedRoots[1].label, 'outputs-b')
+
+    await assert.rejects(
+      worker.request('local.addRoots', { paths: [] }),
+      /请提供至少一个有效/
+    )
+    assert.deepEqual(worker.refusals, [])
+  } finally {
+    await worker.deactivate()
+    if (prevLocalAppData === undefined) delete process.env.LOCALAPPDATA
+    else process.env.LOCALAPPDATA = prevLocalAppData
+    if (prevXdgCache === undefined) delete process.env.XDG_CACHE_HOME
+    else process.env.XDG_CACHE_HOME = prevXdgCache
+    await rm(tempBase, { recursive: true, force: true })
+  }
+
+  // 5) Unconfigured colab.addAccount with useBundledColabx=false and blank colabxPath gives friendly Chinese error
+  const tempBase2 = await mkdtemp(join(tmpdir(), 'colab-cowork-nobundle-'))
+  process.env.LOCALAPPDATA = tempBase2
+  process.env.XDG_CACHE_HOME = tempBase2
+  const host2 = mockHost({ settings: {} })
+  const worker2 = await mountWorker(workerModule, { host: host2 })
+  try {
+    await assert.rejects(
+      worker2.request('colab.addAccount', { alias: 'pro1', useBundledColabx: false, startLogin: false }),
+      /未配置 colabx\.py 路径/
+    )
+    assert.deepEqual(worker2.refusals, [])
+  } finally {
+    await worker2.deactivate()
+    if (prevLocalAppData === undefined) delete process.env.LOCALAPPDATA
+    else process.env.LOCALAPPDATA = prevLocalAppData
+    if (prevXdgCache === undefined) delete process.env.XDG_CACHE_HOME
+    else process.env.XDG_CACHE_HOME = prevXdgCache
+    await rm(tempBase2, { recursive: true, force: true })
+  }
 })
